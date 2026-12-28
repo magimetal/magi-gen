@@ -1,7 +1,7 @@
-use crate::{auth::codex, config::AppPaths};
+use crate::{auth::codex, config::AppPaths, providers::CODEX_PROVIDER};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fmt, fs, path::Path};
+use std::{collections::BTreeMap, fmt, fs, io::Write, path::Path};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Auth {
@@ -27,7 +27,7 @@ pub enum AuthProviderRecord {
         refresh: Option<String>,
         #[serde(default)]
         expires: Option<i64>,
-        #[serde(default)]
+        #[serde(default, alias = "accountId")]
         account_id: Option<String>,
     },
 }
@@ -46,10 +46,54 @@ impl fmt::Debug for AuthProviderRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexCredential {
     pub access: String,
     pub account_id: String,
+}
+
+pub enum CodexAuth<'a> {
+    Missing,
+    Ready(CodexCredential),
+    Refreshable(&'a str),
+    NeedsLogin,
+}
+
+impl Auth {
+    pub fn codex_auth(&self) -> CodexAuth<'_> {
+        let Some(AuthProviderRecord::OAuth {
+            access,
+            refresh,
+            expires,
+            account_id,
+        }) = self.providers.get(CODEX_PROVIDER)
+        else {
+            return CodexAuth::Missing;
+        };
+        if !access.is_empty()
+            && !token_needs_refresh(*expires)
+            && let Some(id) = account_id.as_ref().filter(|id| !id.is_empty())
+        {
+            return CodexAuth::Ready(CodexCredential {
+                access: access.clone(),
+                account_id: id.clone(),
+            });
+        }
+        match refresh.as_deref().filter(|value| !value.is_empty()) {
+            Some(refresh) => CodexAuth::Refreshable(refresh),
+            None => CodexAuth::NeedsLogin,
+        }
+    }
+}
+
+impl From<codex::NormalizedToken> for AuthProviderRecord {
+    fn from(token: codex::NormalizedToken) -> Self {
+        Self::OAuth {
+            access: token.access,
+            refresh: token.refresh,
+            expires: token.expires,
+            account_id: Some(token.account_id),
+        }
+    }
 }
 
 pub fn read_auth(paths: &AppPaths) -> anyhow::Result<Auth> {
@@ -68,14 +112,33 @@ pub fn write_auth(paths: &AppPaths, auth: &Auth) -> anyhow::Result<()> {
     atomic_write_json(&paths.auth_file, auth, Some(0o600))
 }
 
-pub fn update_auth(paths: &AppPaths, mutate: impl FnOnce(&mut Auth)) -> anyhow::Result<Auth> {
+// Lock a stable sibling, not auth.json itself: writes replace that inode.
+fn lock_auth(paths: &AppPaths) -> anyhow::Result<fs::File> {
+    paths.ensure_dirs()?;
+    let mut options = fs::OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(paths.root.join("auth.lock"))
+        .context("could not open auth lock")?;
+    fs2::FileExt::lock_exclusive(&lock).context("could not lock auth store")?;
+    Ok(lock)
+}
+
+pub fn update_auth<T>(paths: &AppPaths, mutate: impl FnOnce(&mut Auth) -> T) -> anyhow::Result<T> {
+    let _lock = lock_auth(paths)?;
     let mut auth = read_auth(paths)?;
-    mutate(&mut auth);
+    let result = mutate(&mut auth);
     write_auth(paths, &auth)?;
-    Ok(auth)
+    Ok(result)
 }
 
 pub fn logout_provider(paths: &AppPaths, provider: &str) -> anyhow::Result<bool> {
+    let _lock = lock_auth(paths)?;
     let mut auth = read_auth(paths)?;
     let removed = auth.providers.remove(provider).is_some();
     if removed {
@@ -92,43 +155,33 @@ pub(crate) fn codex_credential_with_refresh(
     paths: &AppPaths,
     refresh_exchange: impl FnOnce(&str) -> anyhow::Result<codex::NormalizedToken>,
 ) -> anyhow::Result<CodexCredential> {
-    let auth = read_auth(paths)?;
-    let Some(record) = auth.providers.get(crate::providers::CODEX_PROVIDER) else {
-        anyhow::bail!("Not logged in. Run: magi-gen login codex")
-    };
-    let AuthProviderRecord::OAuth {
-        access,
-        refresh,
-        expires,
-        account_id,
-    } = record;
-    if access.is_empty() {
-        anyhow::bail!("Not logged in. Run: magi-gen login codex")
-    }
-    if token_needs_refresh(*expires) {
-        let refresh = refresh
-            .as_deref()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Codex OAuth expired. Run: magi-gen login codex"))?;
-        let token = refresh_exchange(refresh)
-            .map_err(|_| anyhow::anyhow!("Codex OAuth expired. Run: magi-gen login codex"))?;
-        let credential = CodexCredential {
-            access: token.access.clone(),
-            account_id: token.account_id.clone(),
-        };
-        codex::persist_token(paths, token)?;
+    if let CodexAuth::Ready(credential) = read_auth(paths)?.codex_auth() {
         return Ok(credential);
     }
-    let account_id = account_id
-        .clone()
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!("Codex OAuth record missing account id. Run: magi-gen login codex")
-        })?;
-    Ok(CodexCredential {
-        access: access.clone(),
-        account_id,
-    })
+    // Re-read under the lock so two commands never spend the same rotating
+    // token or write a stale credential over a new login or logout.
+    let _lock = lock_auth(paths)?;
+    let mut auth = read_auth(paths)?;
+    let refresh = match auth.codex_auth() {
+        CodexAuth::Ready(credential) => return Ok(credential),
+        CodexAuth::Missing => anyhow::bail!("Not logged in. Run: magi-gen login codex"),
+        CodexAuth::NeedsLogin => {
+            anyhow::bail!("Codex OAuth expired or incomplete. Run: magi-gen login codex")
+        }
+        CodexAuth::Refreshable(refresh) => refresh,
+    };
+    let mut token = refresh_exchange(refresh)
+        .context("Could not refresh Codex OAuth. Retry or run: magi-gen login codex")?;
+    // Only a refresh exchange can inherit an old refresh token, not a new login.
+    token.refresh.get_or_insert_with(|| refresh.to_owned());
+    let credential = CodexCredential {
+        access: token.access.clone(),
+        account_id: token.account_id.clone(),
+    };
+    auth.providers
+        .insert(CODEX_PROVIDER.to_string(), token.into());
+    write_auth(paths, &auth)?;
+    Ok(credential)
 }
 
 pub(crate) fn token_needs_refresh(expires: Option<i64>) -> bool {
@@ -175,12 +228,14 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8], mode: Option<u32>) -> anyho
             .unwrap_or("file"),
         uuid::Uuid::new_v4()
     ));
-    fs::write(&tmp, bytes)?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     if let Some(mode) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
     }
+    options.open(&tmp)?.write_all(bytes)?;
     fs::rename(&tmp, path)?;
     Ok(())
 }
@@ -288,6 +343,69 @@ mod tests {
         assert_eq!(access, "new-access");
         assert_eq!(refresh.as_deref(), Some("old-refresh"));
         assert_eq!(account_id.as_deref(), Some("new-acct"));
+    }
+
+    #[test]
+    fn new_login_does_not_reuse_a_previous_sessions_refresh_token() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_root(temp.path().join("app"));
+        for refresh in [Some("old-refresh".to_string()), None] {
+            codex::persist_token(
+                &paths,
+                codex::NormalizedToken {
+                    access: "access".into(),
+                    refresh,
+                    expires: Some(1),
+                    account_id: "acct".into(),
+                },
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            read_auth(&paths).unwrap().codex_auth(),
+            CodexAuth::NeedsLogin
+        ));
+    }
+
+    #[test]
+    fn concurrent_callers_refresh_an_incomplete_record_only_once() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::from_root(temp.path().join("app"));
+        update_auth(&paths, |auth| {
+            auth.providers.insert(
+                CODEX_PROVIDER.to_string(),
+                AuthProviderRecord::OAuth {
+                    access: String::new(),
+                    refresh: Some("old".into()),
+                    expires: None,
+                    account_id: None,
+                },
+            );
+        })
+        .unwrap();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let cred = codex_credential_with_refresh(&paths, |refresh| {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(refresh, "old");
+                        Ok(codex::NormalizedToken {
+                            access: "new".into(),
+                            refresh: Some("rotated".into()),
+                            expires: Some(chrono::Utc::now().timestamp() + 3600),
+                            account_id: "acct".into(),
+                        })
+                    })
+                    .unwrap();
+                    assert_eq!(cred.access, "new");
+                });
+            }
+        });
+        assert_eq!(calls.into_inner(), 1);
+        let auth = read_auth(&paths).unwrap();
+        let AuthProviderRecord::OAuth { refresh, .. } = &auth.providers[CODEX_PROVIDER];
+        assert_eq!(refresh.as_deref(), Some("rotated"));
     }
 
     #[test]

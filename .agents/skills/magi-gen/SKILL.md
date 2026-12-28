@@ -56,6 +56,8 @@ magi-gen auth status        # Check if configured
 magi-gen import magi-code   # Import creds from ~/.mc/auth.json
 ```
 
+If the browser cannot reach the local callback, paste the final redirect URL or authorization code into the login terminal within five minutes. Never share it in chat.
+
 Auth stored at `~/.magi-gen/auth.json` with `0600` permissions. Override home with `MAGI_GEN_HOME`.
 
 ## Examples
@@ -89,6 +91,7 @@ The system prompt lives in `prompts/system.md` and is compiled in via `include_s
 ```
 ~/.magi-gen/
 ├── auth.json       # OAuth credentials (0600)
+├── auth.lock       # Coordinates credential updates
 ├── settings.json   # Provider config
 └── cache/
 ```

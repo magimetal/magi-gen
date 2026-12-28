@@ -7,7 +7,7 @@ mod output;
 mod providers;
 
 use crate::{
-    auth::store::{self, AuthProviderRecord},
+    auth::store::{self, CodexAuth},
     cli::{AuthCommand, Cli, Command, GenerateArgs, ProviderKind},
     config::AppPaths,
     providers::{
@@ -241,13 +241,12 @@ fn handle_auth(command: AuthCommand) -> anyhow::Result<()> {
         AuthCommand::Status => {
             let paths = AppPaths::resolve()?;
             let auth = config::read_auth(&paths)?;
-            if matches!(
-                auth.providers.get(providers::CODEX_PROVIDER),
-                Some(AuthProviderRecord::OAuth { .. })
-            ) {
-                println!("codex: configured");
-            } else {
-                println!("codex: missing");
+            match auth.codex_auth() {
+                CodexAuth::Ready(_) | CodexAuth::Refreshable(_) => println!("codex: configured"),
+                CodexAuth::Missing => println!("codex: missing"),
+                CodexAuth::NeedsLogin => {
+                    println!("codex: needs re-login. Run: magi-gen login codex")
+                }
             }
             Ok(())
         }

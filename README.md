@@ -51,11 +51,13 @@ Install from crates.io:
 cargo install magi-gen
 ```
 
-Login with Codex/ChatGPT subscription OAuth (opens browser):
+Sign in with your ChatGPT account:
 
 ```sh
 magi-gen login codex
 ```
+
+In an interactive terminal, `magi-gen` tries to open your browser and prints the sign-in URL. If the browser is on another machine, paste the final redirect URL or authorization code into the same terminal within five minutes. You don't need to wait for a timeout.
 
 Generate an image:
 
@@ -130,7 +132,7 @@ magi-gen "a cartoon robot mascot" --transparent -o robot.png
 | `magi-gen generate "prompt" [options]` | Explicit generate subcommand |
 | `magi-gen login codex` | OAuth login via browser (PKCE flow) |
 | `magi-gen logout codex` | Remove stored Codex credentials |
-| `magi-gen auth status` | Check if Codex auth is configured |
+| `magi-gen auth status` | Check local credentials: configured (usable or refreshable), missing, or needs re-login |
 | `magi-gen import magi-code` | Import credentials from `~/.mc/auth.json` (maps `openai-codex` → `codex`) |
 
 ## Options
@@ -155,6 +157,7 @@ Default app home:
 ```text
 ~/.magi-gen/
 ├── auth.json       # OAuth credentials (0600 permissions)
+├── auth.lock       # Coordinates token refresh and credential updates
 ├── settings.json   # Provider configuration
 └── cache/
 ```
@@ -172,7 +175,7 @@ The system prompt lives in `prompts/system.md` and is compiled in at build time 
 - Auth files locked to **owner-only `0600`** on Unix
 - **Symlinked auth files rejected** before read
 - **Never reads `~/.mc/`** except explicit `import magi-code` command
-- OAuth callback **state validation** prevents CSRF
+- OAuth listens on `127.0.0.1:1455` (or `1457` if busy) and checks the callback state before accepting a code or error.
 - All secrets **redacted** in output: bearer tokens, refresh tokens, account IDs, API keys (`sk-*`), OAuth codes
 - **Atomic writes** for auth file updates (temp file + rename)
 

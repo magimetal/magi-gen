@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-28
+
 ### Added
 - Generated hierarchical `AGENTS.md` knowledge bases for repo root and `src/` to guide future agent work.
+
+### Changed
+- Codex login opens the browser in interactive terminals, tries loopback ports 1455 and 1457, and accepts a pasted redirect or code while waiting.
+
+### Fixed
+- Ignore unrelated callbacks and serialize token refresh across concurrent commands.
+- Recognize the current magi-code credential format and report unusable credentials in `auth status`.
 
 ## [0.0.1] - 2025-06-19
 

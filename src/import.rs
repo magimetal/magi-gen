@@ -4,6 +4,7 @@ use crate::{
     providers::CODEX_PROVIDER,
 };
 use anyhow::Context;
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const MAGI_CODE_CODEX_PROVIDER: &str = "openai-codex";
@@ -27,29 +28,24 @@ pub fn import_magi_code_from_file(paths: &AppPaths, source: &Path) -> anyhow::Re
     if !source.exists() {
         anyhow::bail!("magi-code auth file not found at {}", source.display())
     }
-    let source_paths = AppPaths::from_root(
-        source
-            .parent()
-            .context("magi-code auth path has no parent")?
-            .to_path_buf(),
-    );
-    let source_auth = store::read_auth(&source_paths)
+    store::validate_auth_file_before_read(source)?;
+    let bytes = std::fs::read(source)
         .with_context(|| format!("could not read magi-code auth file at {}", source.display()))?;
-    let record = source_auth
-        .providers
+    let auth: serde_json::Value =
+        serde_json::from_slice(&bytes).context("could not parse magi-code auth file")?;
+    // Current magi-code stores providers at the top level alongside metadata.
+    // Only deserialize Codex; unrelated provider types do not belong in our store.
+    let record = auth
         .get(MAGI_CODE_CODEX_PROVIDER)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("magi-code auth has no openai-codex OAuth record"))?;
-    if !matches!(record, AuthProviderRecord::OAuth { .. }) {
-        anyhow::bail!("magi-code openai-codex record is not OAuth")
-    }
-
-    let mut target_auth = store::read_auth(paths)?;
-    let overwritten = target_auth.providers.contains_key(CODEX_PROVIDER);
-    target_auth
-        .providers
-        .insert(CODEX_PROVIDER.to_string(), record);
-    store::write_auth(paths, &target_auth)?;
+        .or_else(|| auth.get("providers")?.get(MAGI_CODE_CODEX_PROVIDER))
+        .context("magi-code auth has no openai-codex OAuth record")?;
+    let record: AuthProviderRecord = AuthProviderRecord::deserialize(record)
+        .map_err(|_| anyhow::anyhow!("magi-code openai-codex record is not valid OAuth"))?;
+    let overwritten = store::update_auth(paths, |auth| {
+        auth.providers
+            .insert(CODEX_PROVIDER.to_string(), record)
+            .is_some()
+    })?;
     Ok(ImportResult { overwritten })
 }
 
@@ -86,6 +82,27 @@ mod tests {
             Some(&oauth("imported"))
         );
         assert!(!app_auth.providers.contains_key(MAGI_CODE_CODEX_PROVIDER));
+    }
+
+    #[test]
+    fn imports_current_magi_code_wire_format_without_other_secrets() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let source = temp.path().join("auth.json");
+        let target = AppPaths::from_root(temp.path().join("app"));
+        let auth = serde_json::json!({
+            "revision": 4,
+            "provider_generations": {"openai-codex": 2},
+            "anthropic": {"type": "api_key", "key": "unrelated"},
+            "openai-codex": {
+                "type": "oauth", "access": "imported", "refresh": "imported-refresh",
+                "expires": 1234567890, "accountId": "imported-acct"
+            }
+        });
+        store::atomic_write_json(&source, &auth, Some(0o600)).unwrap();
+        import_magi_code_from_file(&target, &source).unwrap();
+        let stored = store::read_auth(&target).unwrap();
+        assert_eq!(stored.providers.len(), 1);
+        assert_eq!(stored.providers[CODEX_PROVIDER], oauth("imported"));
     }
 
     #[test]
